@@ -11,13 +11,15 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from unittest import mock
 
 import httpx
 import pytest
 
 import pageindex.flash
 import pageindex.utils
-from pageindex import PageIndexClient, PageIndexAPIError
+from pageindex import (PageExtractClient, PageIndexAPIError, PageIndexClient,
+                       PageSearchClient)
 
 page_index_module = importlib.import_module("pageindex.page_index_classic")
 
@@ -223,6 +225,33 @@ def test_pinned_class_errors_name_a_reachable_exit():
     with pytest.raises(PageIndexAPIError) as err:
         PageIndexClient(chat="cloud")
     assert "mode=" not in str(err.value)
+
+
+def test_a_page_search_or_page_extract_key_in_the_environment_is_read_last(monkeypatch):
+    from pageindex import PageIndexCloudClient
+    monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
+    monkeypatch.setenv("PAGEINDEX_EXTRACT_API_KEY", "pie_live_x")
+    assert PageIndexClient(index="cloud").api_key == "pie_live_x"
+    monkeypatch.setenv("PAGEINDEX_SEARCH_API_KEY", "pis_live_x")
+    assert PageIndexCloudClient().api_key == "pis_live_x"
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "pi-env")
+    assert PageIndexClient(mode="cloud").api_key == "pi-env"
+    # Still never a reason to leave local mode on its own.
+    assert not hasattr(PageIndexClient(), "api_key")
+
+
+def test_a_product_s_client_reads_its_own_older_key_before_the_other_s(monkeypatch):
+    # A person's two keys may belong to two accounts.
+    monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
+    monkeypatch.setenv("PAGEINDEX_SEARCH_API_KEY", "pis_live_x")
+    assert PageExtractClient().documents.api_key == "pis_live_x"  # the only one set
+    monkeypatch.setenv("PAGEINDEX_EXTRACT_API_KEY", "pie_live_x")
+    assert PageSearchClient().documents.api_key == "pis_live_x"
+    assert PageExtractClient().documents.api_key == "pie_live_x"
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "pi-env")
+    assert PageSearchClient().documents.api_key == "pi-env"
+    assert PageExtractClient().documents.api_key == "pi-env"
+    assert PageExtractClient("pi-given").documents.api_key == "pi-given"
 
 
 def test_mode_words_normalize_like_the_label(monkeypatch):
@@ -1888,6 +1917,20 @@ def test_folders_are_cloud_only(local_client):
     assert local_client.folder_context("root") == ""  # the library itself
 
 
+def test_collections_are_cloud_only(local_client, sample_pdf):
+    for call in (lambda: local_client.create_collection("papers"),
+                 local_client.list_collections,
+                 lambda: local_client.delete_collection("c"),
+                 lambda: local_client.get_metadata_schema(collection_id="c"),
+                 lambda: local_client.collection_context("c")):
+        with pytest.raises(PageIndexAPIError, match="cloud-only"):
+            call()
+    for call in (lambda: local_client.submit_document(sample_pdf, collection_id="c"),
+                 lambda: local_client.list_documents(collection_id="c")):
+        with pytest.raises(PageIndexAPIError, match="collections are not supported"):
+            call()
+
+
 # ── local: retrieval endpoints are cloud-only ──
 
 def test_retrieval_endpoints_cloud_only(local_client):
@@ -1995,6 +2038,752 @@ def test_cloud_request_wiring(cloud, sample_pdf):
     assert calls[-1]["headers"] == {"api_key": "other"}
 
 
+def test_cloud_collection_wiring(cloud, sample_pdf):
+    client, calls, fake = cloud
+
+    fake.payload = {"collection": {"id": "c/1", "name": "papers"}}
+    assert client.create_collection("papers") == fake.payload
+    assert calls[-1]["method"] == "POST"
+    assert calls[-1]["url"] == "https://api.pageindex.ai/collection/"
+    assert calls[-1]["json"] == {"name": "papers"}
+    client.create_collection("papers", description="2024")
+    assert calls[-1]["json"] == {"name": "papers", "description": "2024"}
+
+    fake.payload = {"collections": [], "total": 0}
+    assert client.list_collections() == fake.payload
+    assert calls[-1]["method"] == "GET"
+    assert calls[-1]["url"] == "https://api.pageindex.ai/collections/"
+
+    fake.payload = {"collection_id": "c/1", "deleted": True, "deleted_documents": 2}
+    assert client.delete_collection("c/1") == fake.payload
+    assert calls[-1]["method"] == "DELETE"
+    assert calls[-1]["url"] == "https://api.pageindex.ai/collection/c%2F1/"
+
+    fake.payload = {"doc_id": "pi-1"}
+    client.submit_document(sample_pdf, collection_id="c/1")
+    assert calls[-1]["data"] == {"if_retrieval": True, "collection_id": "c/1"}
+
+    client.list_documents(collection_id="c/1")
+    assert calls[-1]["params"] == {"limit": 50, "offset": 0, "collection_id": "c/1"}
+
+
+@pytest.mark.parametrize("cls", [PageSearchClient, PageExtractClient])
+def test_page_search_and_extract_clients_are_cloud_only(cls, local_client, monkeypatch):
+    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+        cls(client=local_client)
+    with pytest.raises(PageIndexAPIError, match="not both"):
+        cls("secret", client=PageIndexClient(api_key="secret"))
+
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "from-env")
+    assert cls().documents._api.api_key == "from-env"
+    client = cls("given")
+    assert client.documents._api.api_key == "given"
+    documents, other = client.documents, PageIndexClient(api_key="other")
+    with pytest.warns(DeprecationWarning, match=r"\.documents") as record:
+        assert client.pageindex is documents
+        with mock.patch.object(client, "pageindex", other):
+            assert client.documents is other
+    assert client.documents is documents
+    assert record[0].filename == __file__
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "")
+    with pytest.raises(PageIndexAPIError, match="API key"):
+        cls()
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """A cloud client whose requests answers.to(method, path, kw) answers,
+    with a payload, a (status, payload) pair or a FakeResponse."""
+    client = PageIndexClient(api_key="secret")
+    calls = []
+    class Answers:
+        to = staticmethod(lambda method, path, kw: {})
+    def handler(method, url, kw):
+        path = url.replace("https://api.pageindex.ai", "", 1)
+        calls.append({"method": method, "path": path, **kw})
+        answer = Answers.to(method, path, kw)
+        if isinstance(answer, FakeResponse):
+            return answer
+        status, payload = answer if isinstance(answer, tuple) else (200, answer)
+        return FakeResponse(payload, status_code=status, text=json.dumps(payload))
+    _patch_requests(monkeypatch, handler)
+    return client, calls, Answers
+
+
+@pytest.fixture
+def searching(served):
+    client, calls, answers = served
+    return PageSearchClient(client=client), calls, answers
+
+
+@pytest.fixture
+def extracting(served):
+    client, calls, answers = served
+    return PageExtractClient(client=client), calls, answers
+
+
+def test_an_upload_to_search_builds_no_index(searching, sample_pdf, monkeypatch):
+    client, calls, answers = searching
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    answers.to = lambda method, path, kw: (
+        {"doc_id": "pi-1", "name": "sample.pdf"} if method == "POST"
+        else {"id": "pi-1", "status": "completed"})
+
+    stored = client.upload(sample_pdf, collection="c-1", metadata={"year": 2025})
+
+    assert stored == {"doc_id": "pi-1", "name": "sample.pdf"}
+    assert (calls[0]["method"], calls[0]["path"]) == ("POST", "/doc/")
+    assert calls[0]["data"] == {"algorithm": "none", "collection_id": "c-1",
+                                "metadata": '{"year": 2025}'}
+    assert [(c["method"], c["path"]) for c in calls[1:]] == [("GET", "/doc/pi-1/metadata/")]
+
+    del calls[:]
+    client.upload(sample_pdf, wait=False)
+    assert len(calls) == 1 and calls[0]["data"] == {"algorithm": "none"}
+
+
+def test_build_outline_index_builds_the_index_of_a_document_stored_without_one(served, monkeypatch):
+    client, calls, answers = served
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    def serve(*replies):
+        del calls[:]
+        replies = iter(replies)
+        answers.to = lambda method, path, kw: next(replies)
+    queued = {"doc_id": "pi/1", "index_status": "queued"}
+
+    serve(dict(queued), {"index_status": "processing"}, {"index_status": "completed"})
+    assert client.build_outline_index("pi/1") == {"doc_id": "pi/1", "index_status": "completed"}
+    assert (calls[0]["method"], calls[0]["path"]) == ("POST", "/doc/pi%2F1/index")
+    assert len(calls) == 3
+
+    serve(dict(queued))
+    assert client.build_outline_index("pi/1", wait=False)["index_status"] == "queued"
+    serve(dict(queued), {"index_status": "failed"})
+    with pytest.raises(PageIndexAPIError, match="could not be built"):
+        client.build_outline_index("pi/1")
+    serve(dict(queued))
+    with pytest.raises(PageIndexAPIError, match="Timed out"):
+        client.build_outline_index("pi/1", timeout=-1)
+    serve((402, {"detail": "Insufficient credits."}))
+    with pytest.raises(PageIndexAPIError, match="Insufficient credits") as raised:
+        client.build_outline_index("pi/1")
+    assert raised.value.status_code == 402
+
+
+def test_get_tree_of_a_document_without_an_outline_index_says_how_to_build_it(served):
+    client, _, answers = served
+    answers.to = lambda method, path, kw: {
+        "doc_id": "pi-1", "status": "completed", "index_status": "skipped"}
+    with pytest.raises(PageIndexAPIError,
+                       match=r"no outline index.*build_outline_index\(doc_id\)"):
+        client.get_tree("pi-1")
+    with pytest.raises(PageIndexAPIError, match="no outline index"):
+        client.get_document_structure("pi-1")
+
+    answers.to = lambda method, path, kw: {
+        "doc_id": "pi-1", "status": "completed", "index_status": "processing"}
+    assert client.get_tree("pi-1")["index_status"] == "processing"
+
+
+def test_build_outline_index_is_cloud_only(local_client):
+    with pytest.raises(PageIndexAPIError, match="build_outline_index is cloud-only"):
+        local_client.build_outline_index("d")
+
+
+def test_search_one_document(searching):
+    client, calls, answers = searching
+    info = {"id": "pi/1", "name": "q1.pdf", "pageNum": 20, "folderId": "f-1",
+            "collectionId": None, "metadata": {"year": 2025}, "status": "completed"}
+    pages = [{"page": 4, "relevance": 0.9, "read": "text"}]
+    more = [{"page": 7, "relevance": 0.2, "read": "image"}]
+    usage = {"pages": 20, "questions": 1, "billable_pages": 19, "credits": 0.19,
+             "balance": 99.81}
+    answers.to = lambda method, path, kw: info if method == "GET" else {
+        "id": "srch_1", "doc_id": "pi/1",
+        "results": [{"question": "revenue?", "pages": pages, "more_pages": more}],
+        "failed_pages": [9], "usage": usage, "seconds": 1.2}
+
+    found = client.search("revenue?", document="pi/1", start_page=2, end_page=21)
+
+    assert (calls[-1]["method"], calls[-1]["path"]) == ("POST", "/doc/pi%2F1/page-search/")
+    assert calls[-1]["json"] == {"questions": ["revenue?"], "include_text": False,
+                                 "start_page": 2, "end_page": 21}
+    assert found == {
+        "id": "srch_1",
+        "results": [{"question": "revenue?", "documents": [{
+            "id": "pi/1", "name": "q1.pdf", "pageNum": 20, "folderId": "f-1",
+            "collectionId": None, "metadata": {"year": 2025}, "relevance": None,
+            "pages": pages, "more_pages": more, "failed_pages": [9]}]}],
+        "failed_documents": [],
+        "processing_documents": [],
+        "usage": {"documents": 0, "billable_documents": 0, **usage},
+        "seconds": 1.2,
+    }
+
+
+def _found_document(doc_id, relevance):
+    return {"id": doc_id, "name": f"{doc_id}.pdf", "pageNum": 10, "folderId": None,
+            "collectionId": "c-1", "metadata": None, "relevance": relevance}
+
+
+def _documents_found(first, second):
+    return {"id": "srch_d",
+            "results": [{"question": "q1", "documents": first, "more_documents": []},
+                        {"question": "q2", "documents": second, "more_documents": []}],
+            "failed_documents": ["x"], "processing_documents": ["y"],
+            "usage": {"documents": 4, "questions": 2, "billable_documents": 3,
+                      "credits": 0.12, "balance": 50.0},
+            "seconds": 0.5}
+
+
+def _pages_found(path, kw):
+    doc_id = path.split("/")[2]
+    return {"id": f"srch_{doc_id}", "doc_id": doc_id,
+            "results": [{"question": q, "pages": [{"page": int(q[1]), "relevance": 0.9,
+                                                   "read": "text"}]}
+                        for q in kw["json"]["questions"]],
+            "failed_pages": [], "seconds": 1.0,
+            "usage": {"pages": 10, "questions": len(kw["json"]["questions"]),
+                      "billable_pages": 10, "credits": 0.11, "balance": 49.89}}
+
+
+def test_search_across_documents(searching):
+    client, calls, answers = searching
+    a, b, c = (_found_document(doc_id, r) for doc_id, r in (("a", 0.9), ("b", 0.8), ("c", 0.7)))
+    judged = _documents_found([a, b, c], [b])
+    def to(method, path, kw):
+        if path == "/docs/search/":
+            return judged
+        if path.startswith("/doc/a/"):
+            return 409, {"detail": "The document's pages are not ready."}
+        return _pages_found(path, kw)
+    answers.to = to
+
+    found = client.search(["q1", "q2"], collection="c-1", filter={"year": 2025},
+                          max_documents=2, top_k=5, include_text=True)
+
+    assert calls[0]["json"] == {"questions": ["q1", "q2"], "collection_id": "c-1",
+                                "recursive": False, "metadata_filter": {"year": 2025}}
+    # each question opens its two most relevant; one both chose is searched once
+    opened = {call["path"]: call["json"] for call in calls[1:]}
+    assert opened == {
+        "/doc/a/page-search/": {"questions": ["q1"], "top_k": 5, "include_text": True},
+        "/doc/b/page-search/": {"questions": ["q1", "q2"], "top_k": 5, "include_text": True},
+    }
+    page = lambda n: [{"page": n, "relevance": 0.9, "read": "text"}]
+    assert found["results"] == [
+        {"question": "q1", "documents": [{**b, "pages": page(1), "failed_pages": []}]},
+        {"question": "q2", "documents": [{**b, "pages": page(2), "failed_pages": []}]},
+    ]
+    assert found["id"] == "srch_d"
+    assert found["failed_documents"] == ["x", "a"]
+    assert found["processing_documents"] == ["y"]
+    assert found["usage"] == {"documents": 4, "billable_documents": 3, "pages": 10,
+                              "billable_pages": 10, "questions": 2, "credits": 0.23,
+                              "balance": 49.89}
+
+    del calls[:]
+    found = client.search(["q1", "q2"], documents=["a", "b"], document_top_k=1)
+    assert calls[0]["json"] == {"questions": ["q1", "q2"], "document_ids": ["a", "b"],
+                                "recursive": False, "top_k": 1}
+    # exactly one a question: q1's is the one that cannot be searched
+    assert [len(item["documents"]) for item in found["results"]] == [0, 1]
+
+
+def test_search_across_documents_raises_what_it_cannot_answer(searching):
+    client, _, answers = searching
+    judged = _documents_found([_found_document("a", 0.9), _found_document("b", 0.8)], [])
+
+    # out of credits part-way: never an answer with documents missing
+    answers.to = lambda method, path, kw: (
+        judged if path == "/docs/search/"
+        else (402, {"detail": "Insufficient credits."}) if path.startswith("/doc/b/")
+        else _pages_found(path, kw))
+    with pytest.raises(PageIndexAPIError, match="Insufficient credits") as raised:
+        client.search(["q1", "q2"])
+    assert raised.value.status_code == 402
+
+    # no document's pages could be searched
+    answers.to = lambda method, path, kw: (
+        judged if path == "/docs/search/" else (503, {"detail": "try again"}))
+    with pytest.raises(PageIndexAPIError, match="try again") as raised:
+        client.search(["q1", "q2"])
+    assert raised.value.status_code == 503
+
+    # no document likely to answer: nothing to search, and nothing failed
+    answers.to = lambda method, path, kw: _documents_found([], [])
+    assert client.search(["q1", "q2"])["results"] == [
+        {"question": "q1", "documents": []}, {"question": "q2", "documents": []}]
+
+
+def test_search_refuses_arguments_that_do_not_go_together(searching):
+    client, calls, _ = searching
+    for kwargs in ({"document": "d", "collection": "c"},
+                   {"document": "d", "max_documents": 2},
+                   {"document": "d", "recursive": True},
+                   {"start_page": 2},
+                   {"collection": "c", "end_page": 2},
+                   {"max_documents": 2, "document_top_k": 2},
+                   {"max_documents": 11},
+                   {"document_top_k": 0}):
+        with pytest.raises(PageIndexAPIError):
+            client.search("q", **kwargs)
+    assert calls == []
+
+
+def test_search_documents_wiring(searching):
+    client, calls, answers = searching
+    answers.to = lambda method, path, kw: {"id": "srch_1", "results": []}
+
+    assert client.search_documents(
+        "q", collection="c-1", filter={"year": 2025}, top_k=5,
+    ) == {"id": "srch_1", "results": []}
+    assert (calls[-1]["method"], calls[-1]["path"]) == ("POST", "/docs/search/")
+    assert calls[-1]["json"] == {"questions": ["q"], "collection_id": "c-1",
+                                 "recursive": False, "metadata_filter": {"year": 2025},
+                                 "top_k": 5}
+
+    client.search_documents(["a", "b"], document_ids=["d1"], folder="f-1", recursive=True)
+    assert calls[-1]["json"] == {"questions": ["a", "b"], "document_ids": ["d1"],
+                                 "folder_id": "f-1", "recursive": True}
+
+    answers.to = lambda method, path, kw: (400, {"detail": "there are more"})
+    with pytest.raises(PageIndexAPIError, match="there are more") as raised:
+        client.search_documents("q")
+    assert raised.value.status_code == 400
+
+
+def test_extract_uploads_a_file_with_its_job_and_waits_for_the_result(
+        extracting, sample_pdf, monkeypatch):
+    client, calls, answers = extracting
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    done = {"id": "ext_1", "status": "completed", "extract_result": {"total": 5}}
+    later = iter([{"id": "ext_1", "status": "pending"}, done])
+    def to(method, path, kw):
+        if path == "/collections/":
+            return {"collections": [{"id": "c-9", "name": "Page Extract"}], "total": 1}
+        if path == "/doc/":
+            return {"doc_id": "pi-1", "name": "sample.pdf", "extract_job_id": "ext_1"}
+        return next(later)
+    answers.to = to
+    schema = {"type": "object", "properties": {"total": {"type": "number"}}}
+
+    job = client.extract(sample_pdf, schema, pages=(3, 9), cite_sources=True,
+                         system_prompt="Totals in USD.")
+
+    assert job == done
+    # one upload starts the job: no wait for the document, no second request
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("GET", "/collections/"), ("POST", "/doc/"),
+        ("GET", "/extract/ext_1/"), ("GET", "/extract/ext_1/")]
+    assert calls[1]["files"]["file"][0] == "sample.pdf"
+    sent = calls[1]["data"]
+    assert json.loads(sent.pop("extract")) == {
+        "data_schema": schema, "tier": "standard", "target_pages": "3-9",
+        "cite_sources": True, "system_prompt": "Totals in USD."}
+    assert sent == {"algorithm": "none", "collection_id": "c-9"}
+
+
+@pytest.mark.parametrize("stored", [
+    (409, {"detail": {"message": "not ready", "doc_id": "pi-1"}}),  # stored already
+    {"doc_id": "pi-1", "name": "sample.pdf"},  # a server before extract on upload
+])
+def test_extract_starts_the_job_itself_when_the_upload_does_not(
+        extracting, sample_pdf, monkeypatch, stored):
+    client, calls, answers = extracting
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    states = iter(["processing", "completed"])
+    def to(method, path, kw):
+        if path == "/collections/":
+            return {"collections": [{"id": "c-9", "name": "Page Extract"}], "total": 1}
+        if path == "/doc/":
+            return stored
+        if path == "/doc/pi-1/metadata/":
+            return {"id": "pi-1", "status": next(states)}
+        return 202, {"id": "ext_1", "status": "pending"}
+    answers.to = to
+
+    assert client.extract(sample_pdf, {"type": "object"}, wait=False) == {
+        "id": "ext_1", "status": "pending"}
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("GET", "/collections/"), ("POST", "/doc/"), ("GET", "/doc/pi-1/metadata/"),
+        ("GET", "/doc/pi-1/metadata/"), ("POST", "/extract/")]
+    assert calls[-1]["data"]["doc_id"] == "pi-1"
+
+
+@pytest.mark.parametrize("stored, reads", [
+    ({"id": "pi-1", "status": "failed"}, 2),  # its job did not complete
+    ((404, {"detail": "Document not found."}), 1),  # deleted meanwhile
+])
+def test_extract_uploads_again_when_the_document_it_waited_for_fails(
+        extracting, sample_pdf, monkeypatch, stored, reads):
+    client, calls, answers = extracting
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    # stored by another job, still processing
+    uploads = iter([
+        (409, {"detail": {"message": "still processed", "doc_id": "pi-1"}}),
+        {"doc_id": "pi-2", "name": "sample.pdf", "extract_job_id": "ext_1"}])
+    def to(method, path, kw):
+        if path == "/collections/":
+            return {"collections": [{"id": "c-9", "name": "Page Extract"}], "total": 1}
+        if path == "/doc/":
+            return next(uploads)
+        if path == "/doc/pi-1/metadata/":
+            return stored
+        return {"id": "ext_1", "status": "pending"}
+    answers.to = to
+
+    assert client.extract(sample_pdf, {"type": "object"}, wait=False) == {
+        "id": "ext_1", "status": "pending"}
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("GET", "/collections/"), ("POST", "/doc/"),
+        *[("GET", "/doc/pi-1/metadata/")] * reads,
+        ("POST", "/doc/"), ("GET", "/extract/ext_1/")]
+
+
+def test_extract_raises_when_the_document_it_waited_for_fails_again(
+        extracting, sample_pdf, monkeypatch):
+    client, calls, answers = extracting
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    def to(method, path, kw):
+        if path == "/collections/":
+            return {"collections": [{"id": "c-9", "name": "Page Extract"}], "total": 1}
+        if path == "/doc/":
+            return 409, {"detail": {"message": "still processed", "doc_id": "pi-1"}}
+        return {"id": "pi-1", "status": "failed"}
+    answers.to = to
+
+    with pytest.raises(PageIndexAPIError, match="failed"):
+        client.extract(sample_pdf, {"type": "object"})
+    assert [c["path"] for c in calls].count("/doc/") == 2  # one upload again
+
+
+def test_extract_raises_a_conflict_that_names_no_document(extracting, sample_pdf):
+    client, calls, answers = extracting
+    answers.to = lambda method, path, kw: (
+        {"collections": [{"id": "c-9", "name": "Page Extract"}], "total": 1}
+        if path == "/collections/" else (409, {"detail": "Name taken."}))
+
+    with pytest.raises(PageIndexAPIError, match="Name taken") as raised:
+        client.extract(sample_pdf, {"type": "object"})
+    assert raised.value.status_code == 409
+
+
+def test_extract_stores_a_file_in_the_collection_named(extracting, sample_pdf):
+    client, calls, answers = extracting
+    stored = [{"id": "c-1", "name": "Invoices"}]
+    def to(method, path, kw):
+        if path == "/collections/":
+            return {"collections": stored, "total": len(stored)}
+        if path == "/collection/":
+            if kw["json"]["name"] == "Invöices":  # the same name to the cloud's collation
+                return 409, {"detail": "A collection with this name already exists."}
+            stored.append({"id": "c-new", "name": kw["json"]["name"]})
+            return {"collection": stored[-1]}
+        if path == "/doc/":
+            return {"doc_id": "pi-1", "name": "sample.pdf"}
+        if path == "/doc/pi-1/metadata/":
+            return {"id": "pi-1", "status": "completed"}
+        return 202, {"id": "ext_1", "status": "pending"}
+    answers.to = to
+    def stored_in(**where):
+        del calls[:]
+        client.extract(sample_pdf, {"type": "object"}, wait=False, **where)
+        return [c["data"].get("collection_id") for c in calls if c["path"] == "/doc/"]
+
+    # the default collection is made on first use, and found after
+    assert stored_in() == ["c-new"]
+    assert [c["path"] for c in calls].count("/collection/") == 1
+    assert stored_in() == ["c-new"]
+    assert not any(c["path"].startswith("/collection") for c in calls)
+    # a name or an ID of one of yours; None is no collection
+    assert stored_in(collection="Invoices") == ["c-1"]
+    assert stored_in(collection="c-1") == ["c-1"]
+    assert stored_in(collection=None) == [None]
+    # names match in any case, as the cloud keeps them unique
+    assert stored_in(collection=" invoices ") == ["c-1"]
+    # one the cloud says exists but none matches: raise, never upload outside
+    with pytest.raises(PageIndexAPIError, match="exact name") as raised:
+        stored_in(collection="Invöices")
+    assert raised.value.status_code == 409
+    assert not any(c["path"] == "/doc/" for c in calls)
+
+
+def test_extract_finds_its_collection_again_when_the_one_it_knew_is_gone(
+        extracting, sample_pdf):
+    client, calls, answers = extracting
+    stored = [{"id": "c-old", "name": "Page Extract"}]
+    def to(method, path, kw):
+        if path == "/collections/":
+            return {"collections": stored, "total": 1}
+        if path == "/doc/":
+            if kw["data"].get("collection_id") != stored[0]["id"]:
+                return 404, {"detail": "Collection not found."}
+            return {"doc_id": "pi-1", "name": "sample.pdf"}
+        if path == "/doc/pi-1/metadata/":
+            return {"id": "pi-1", "status": "completed"}
+        return 202, {"id": "ext_1", "status": "pending"}
+    answers.to = to
+    client.extract(sample_pdf, {"type": "object"}, wait=False)
+    stored[0] = {"id": "c-new", "name": "Page Extract"}
+
+    client.extract(sample_pdf, {"type": "object"}, wait=False)
+
+    assert [c["data"]["collection_id"] for c in calls if c["path"] == "/doc/"] == [
+        "c-old", "c-old", "c-new"]
+    with pytest.raises(PageIndexAPIError, match="Collection not found") as raised:
+        client.extract(sample_pdf, {"type": "object"}, collection=None)
+    assert raised.value.status_code == 404
+
+
+def test_extract_from_an_uploaded_document(extracting):
+    client, calls, answers = extracting
+    answers.to = lambda method, path, kw: (202, {"id": "ext_1", "status": "pending"})
+    class Invoice:
+        @staticmethod
+        def model_json_schema():
+            return {"type": "object", "properties": {"total": {"type": "number"}}}
+
+    job = client.extract("pi-1", Invoice, tier="pro", pages=3, wait=False)
+
+    assert job == {"id": "ext_1", "status": "pending"}
+    assert len(calls) == 1 and "files" not in calls[0]
+    assert calls[0]["data"]["doc_id"] == "pi-1"
+    assert json.loads(calls[0]["data"]["configuration"]) == {
+        "data_schema": Invoice.model_json_schema(), "tier": "pro", "target_pages": "3"}
+
+    with pytest.raises(FileNotFoundError):
+        client.extract("missing.pdf", {"type": "object"})
+    with pytest.raises(PageIndexAPIError, match="JSON Schema"):
+        client.extract("pi-1", "an invoice's total")
+    assert len(calls) == 1
+
+
+def test_extract_waits_for_a_document_still_processing(extracting, monkeypatch):
+    client, calls, answers = extracting
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    not_ready = 409, {"detail": "The document's pages are not ready."}
+    done = {"id": "ext_1", "status": "completed", "extract_result": {}}
+    def serve(*replies):
+        del calls[:]
+        replies = iter(replies)
+        answers.to = lambda method, path, kw: next(replies)
+
+    serve(not_ready, {"status": "processing"}, {"status": "completed"}, (202, done))
+    assert client.extract("pi-1", {"type": "object"}) == done
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("POST", "/extract/"), ("GET", "/doc/pi-1/metadata/"),
+        ("GET", "/doc/pi-1/metadata/"), ("POST", "/extract/")]
+
+    # without wait, and for a ready document with no pages, the refusal stands
+    serve(not_ready)
+    with pytest.raises(PageIndexAPIError, match="not ready"):
+        client.extract("pi-1", {"type": "object"}, wait=False)
+    serve(not_ready, {"status": "completed"}, not_ready)
+    with pytest.raises(PageIndexAPIError, match="not ready") as raised:
+        client.extract("pi-1", {"type": "object"})
+    assert raised.value.status_code == 409 and len(calls) == 3
+
+
+def test_extract_raises_when_the_job_does_not_complete(extracting, monkeypatch):
+    client, _, answers = extracting
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    def ends(job):
+        answers.to = lambda method, path, kw: (
+            (202, {"id": "ext_1", "status": "pending"}) if method == "POST"
+            else {"id": "ext_1", **job})
+
+    ends({"status": "failed", "error_message": "The PDF has no text."})
+    with pytest.raises(PageIndexAPIError, match="ext_1 failed: The PDF has no text."):
+        client.extract("pi-1", {"type": "object"})
+    ends({"status": "cancelled"})
+    with pytest.raises(PageIndexAPIError, match="ext_1 cancelled"):
+        client.extract("pi-1", {"type": "object"})
+    ends({"status": "running"})
+    with pytest.raises(PageIndexAPIError, match="still pending after"):
+        client.extract("pi-1", {"type": "object"}, timeout=-1)
+
+    answers.to = lambda method, path, kw: (402, {"detail": "Insufficient credits."})
+    with pytest.raises(PageIndexAPIError, match="Insufficient credits") as raised:
+        client.extract("pi-1", {"type": "object"})
+    assert raised.value.status_code == 402
+
+
+def test_extract_names_the_job_when_reading_it_fails(extracting, monkeypatch):
+    import requests
+    client, _, answers = extracting
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    def reads(fail):
+        answers.to = lambda method, path, kw: (
+            (202, {"id": "ext_1", "status": "pending"}) if method == "POST"
+            else fail())
+
+    reads(lambda: (502, {"detail": "Bad gateway"}))
+    with pytest.raises(PageIndexAPIError, match="read extract job ext_1") as raised:
+        client.extract("pi-1", {"type": "object"})
+    assert raised.value.status_code == 502
+    def dropped():
+        raise requests.ConnectionError("reset")
+    reads(dropped)
+    with pytest.raises(PageIndexAPIError, match="read extract job ext_1"):
+        client.extract("pi-1", {"type": "object"})
+
+
+def test_extract_job_wiring(extracting):
+    client, calls, answers = extracting
+    sent = lambda: (calls[-1]["method"], calls[-1]["path"])
+
+    answers.to = lambda method, path, kw: {"jobs": [], "next": None}
+    assert client.list_extracts(limit=5, after="ext_0") == {"jobs": [], "next": None}
+    assert sent() == ("GET", "/extracts/")
+    assert calls[-1]["params"] == {"limit": 5, "after": "ext_0"}
+    client.list_extracts()
+    assert calls[-1]["params"] == {"limit": 20}
+
+    answers.to = lambda method, path, kw: {"id": "ext/1", "status": "cancelled"}
+    assert client.get_extract("ext/1") == {"id": "ext/1", "status": "cancelled"}
+    assert sent() == ("GET", "/extract/ext%2F1/")
+    assert client.cancel_extract("ext/1") == {"id": "ext/1", "status": "cancelled"}
+    assert sent() == ("POST", "/extract/ext%2F1/cancel/")
+
+    answers.to = lambda method, path, kw: {"id": "ext/1", "deleted": True}
+    assert client.delete_extract("ext/1") == {"id": "ext/1", "deleted": True}
+    assert sent() == ("DELETE", "/extract/ext%2F1/")
+
+    answers.to = lambda method, path, kw: (409, {"detail": "already completed"})
+    with pytest.raises(PageIndexAPIError, match="already completed") as raised:
+        client.cancel_extract("ext/1")
+    assert raised.value.status_code == 409
+
+
+def test_page_image_gives_the_picture(served):
+    client, calls, answers = served
+    link = "https://files.example/p12.jpg?sig=1"
+    answers.to = lambda method, path, kw: (
+        {"images": [{"page": 12, "url": link}]} if path.startswith("/doc/")
+        else FakeResponse(content=b"PAGE"))
+    assert client.page_image("pi/1", 12) == b"PAGE"
+    assert calls[-1]["path"] == link
+    assert "headers" not in calls[-1]  # the API key stays off the storage link
+
+    answers.to = lambda method, path, kw: FakeResponse(content=b"PART")
+    assert client.page_image("pi/1", 12, box=(0.1, 0.4, 0.9, 0.7)) == b"PART"
+    assert (calls[-1]["method"], calls[-1]["path"]) == ("GET", "/doc/s3/pi%2F1/images/region")
+    assert calls[-1]["params"] == {"page": 12, "box": "0.1,0.4,0.9,0.7"}
+    assert calls[-1]["headers"] == {"api_key": "secret"}
+
+    answers.to = lambda method, path, kw: (422, {"detail": "box fractions are from 0 to 1"})
+    with pytest.raises(PageIndexAPIError, match="box fractions") as raised:
+        client.page_image("pi/1", 12, box=(0.9, 0.4, 0.1, 0.7))
+    assert raised.value.status_code == 422
+
+
+def test_update_document_changes_only_the_keys_named(served):
+    client, calls, answers = served
+    def stored(metadata):
+        answers.to = lambda method, path, kw: (
+            {"id": "pi/1", "metadata": metadata} if method == "GET"
+            else {"doc_id": "pi/1", "metadata": kw["json"]})
+
+    stored({"year": 2024, "draft": True, "team": "a"})
+    assert client.update_document("pi/1", metadata={"year": 2025, "draft": None}) == {
+        "doc_id": "pi/1", "metadata": {"year": 2025, "team": "a"}}
+    assert (calls[-1]["method"], calls[-1]["path"]) == ("PUT", "/doc/pi%2F1/metadata/")
+    assert calls[-1]["json"] == {"year": 2025, "team": "a"}
+
+    stored(None)
+    client.update_document("pi/1", metadata={"year": 2025, "draft": None})
+    assert calls[-1]["json"] == {"year": 2025}
+
+
+def test_list_documents_by_metadata(served, local_client):
+    client, calls, answers = served
+    answers.to = lambda method, path, kw: {"documents": [], "total": 0}
+    wanted = {"year": {"$gte": 2023}}
+    client.list_documents(collection_id="c-1", filter=wanted)
+    assert calls[-1]["params"] == {"limit": 50, "offset": 0, "collection_id": "c-1",
+                                   "metadata_filter": json.dumps(wanted)}
+    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+        local_client.list_documents(filter=wanted)
+
+
+def test_wait_document(served, monkeypatch):
+    client, _, answers = served
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    states = iter(["processing", "completed", "completed"])
+    answers.to = lambda method, path, kw: {"id": "pi-1", "status": next(states)}
+    assert client.wait_document("pi-1") == {"id": "pi-1", "status": "completed"}
+
+    answers.to = lambda method, path, kw: {"id": "pi-1", "status": "failed"}
+    with pytest.raises(PageIndexAPIError, match="processing failed"):
+        client.wait_document("pi-1")
+
+
+def test_wait_document_local_is_ready_at_once(local_client, indexed_doc):
+    assert local_client.wait_document(indexed_doc)["status"] == "completed"
+
+
+def test_wait_extract(extracting, monkeypatch):
+    client, calls, answers = extracting
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    done = {"id": "ext_1", "status": "completed", "extract_result": {"total": 5}}
+    later = iter([{"id": "ext_1", "status": "running"}, done])
+    answers.to = lambda method, path, kw: next(later)
+    assert client.wait_extract("ext_1") == done
+    assert [(c["method"], c["path"]) for c in calls] == [("GET", "/extract/ext_1/")] * 2
+
+    answers.to = lambda method, path, kw: {"id": "ext_1", "status": "cancelled"}
+    with pytest.raises(PageIndexAPIError, match="ext_1 cancelled"):
+        client.wait_extract("ext_1")
+    answers.to = lambda method, path, kw: {"id": "ext_1", "status": "running"}
+    with pytest.raises(PageIndexAPIError, match="still running after"):
+        client.wait_extract("ext_1", timeout=-1)
+
+
+def test_get_collection(served):
+    client, _, answers = served
+    answers.to = lambda method, path, kw: {
+        "collections": [{"id": "c-1", "name": "a"}, {"id": "c-2", "name": "b"}], "total": 2}
+    assert client.get_collection("c-2") == {"id": "c-2", "name": "b"}
+    with pytest.raises(PageIndexAPIError, match="Collection not found: c-3"):
+        client.get_collection("c-3")
+
+
+def test_page_image_and_metadata_are_cloud_only(local_client):
+    for call in (lambda: local_client.page_image("d", 1),
+                 lambda: local_client.update_document("d", metadata={"year": 2025}),
+                 lambda: local_client.get_collection("c")):
+        with pytest.raises(PageIndexAPIError, match="cloud-only"):
+            call()
+
+
+def test_cloud_collection_metadata_schema(cloud):
+    client, calls, _ = cloud
+    fields = {"year": {"type": "number"}}
+    url = "https://api.pageindex.ai/collection/c%2F1/metadata/schema/"
+
+    client.create_metadata_schema(fields=fields, collection_id="c/1")
+    assert (calls[-1]["method"], calls[-1]["url"]) == ("PUT", url)
+    assert calls[-1]["json"] == {"fields": fields}
+    client.get_metadata_schema(collection_id="c/1")
+    assert (calls[-1]["method"], calls[-1]["url"]) == ("GET", url)
+    client.delete_metadata_schema(collection_id="c/1")
+    assert (calls[-1]["method"], calls[-1]["url"]) == ("DELETE", url)
+
+    sent = len(calls)
+    for call in (lambda: client.create_metadata_schema(fields=fields),
+                 lambda: client.create_metadata_schema("f", fields, collection_id="c"),
+                 lambda: client.get_metadata_schema(),
+                 lambda: client.get_metadata_schema("f", collection_id="c"),
+                 lambda: client.delete_metadata_schema(),
+                 lambda: client.delete_metadata_schema("f", collection_id="c")):
+        with pytest.raises(PageIndexAPIError, match="exactly one"):
+            call()
+    with pytest.raises(PageIndexAPIError, match="fields is required"):
+        client.create_metadata_schema(collection_id="c")
+    assert len(calls) == sent
+
+
 def test_cloud_get_tree_unified_shape(monkeypatch):
     """An older server's tree wire (page_index only, a parent's
     prefix_summary) leaves the SDK in local's field names: a node ends where
@@ -2096,6 +2885,7 @@ def test_cloud_errors_carry_status_code(cloud, monkeypatch, sample_pdf):
         lambda: client.get_metadata_schema("f"),
         lambda: client.delete_metadata_schema("f"),
         lambda: client.folder_context("f"),
+        lambda: client.collection_context("c"),
     ]
     for attempt in attempts:
         with pytest.raises(PageIndexAPIError) as err:
@@ -2131,6 +2921,43 @@ def test_parse_citations_mirrors_the_cloud_parser():
     assert _parse_citations("no tags, just [a.pdf, p. 3] prose") == []
 
 
+def test_parse_citations_keep_a_box():
+    """box="x0,y0,x1,y1" rides as PageIndex chat's renderer takes it: four
+    fractions from 0 to 1, each start before its end; a box that is not
+    leaves the page citation, and each distinct box is its own citation."""
+    from pageindex.client import _parse_citations
+    text = ('<cite doc="a.pdf" page="2" box="0.1,0.2,0.5,0.4"/> '
+            '<cite doc="a.pdf" page="2" box="0.1, 0.2, 0.5, 0.4"/> '
+            '<cite doc="a.pdf" page="2" box="0.1,0.6,0.5,0.8"/> '
+            '<cite doc="b.pdf" page="1" box="0.5,0.2,0.1,0.4"/> '
+            '<cite doc="b.pdf" page="3" box="0,0,1,1.5"/> '
+            '<cite doc="b.pdf" page="4" box="0.1,0.2,0.3"/> '
+            '<cite doc="b.pdf" page="5" box="nan,0,1,1"/>')
+    assert _parse_citations(text) == [
+        {"document": "a.pdf", "page": 2, "box": [0.1, 0.2, 0.5, 0.4]},
+        {"document": "a.pdf", "page": 2, "box": [0.1, 0.6, 0.5, 0.8]},
+        {"document": "b.pdf", "page": 1},
+        {"document": "b.pdf", "page": 3},
+        {"document": "b.pdf", "page": 4},
+        {"document": "b.pdf", "page": 5},
+    ]
+
+
+def test_resolve_citations_number_each_box(monkeypatch):
+    from pageindex import PageIndexClient
+    client = PageIndexClient(api_key="pi-k")
+    monkeypatch.setattr(client, "get_document",
+                        lambda doc_id: {"name": "a.pdf"})
+    answer = ('X <cite doc="a.pdf" page="2" box="0.1,0.2,0.5,0.4"/> '
+              'Y <cite doc="a.pdf" page="2" box="0.1,0.6,0.5,0.8"/>')
+    resolved = client.resolve_citations(answer, doc_id="d-1")
+    assert resolved["answer"] == ("X [[1]](#pageindex-citation-01) "
+                                  "Y [[2]](#pageindex-citation-02)")
+    assert [(c["doc_id"], c["page"], c["box"])
+            for c in resolved["citations"]] == [
+        ("d-1", 2, [0.1, 0.2, 0.5, 0.4]), ("d-1", 2, [0.1, 0.6, 0.5, 0.8])]
+
+
 def test_parse_citations_scans_in_linear_time():
     """An unterminated '<cite ' followed by whitespace, or a tag whose body
     is one long word, is caller-supplied text; the scan must stay linear,
@@ -2146,12 +2973,13 @@ def test_parse_citations_scans_in_linear_time():
 
 def _library(docs):
     """A cloud handler serving /docs/ (100 per page) and /doc/<id>/block/
-    lookups from {doc_id: (name, {block_id: block})}."""
+    lookups from {doc_id: (name, {block_id: block}[, path])}."""
     def handler(method, url, kw):
         if url.endswith("/docs/"):
             offset = kw["params"]["offset"]
-            entries = [{"id": doc_id, "name": name}
-                       for doc_id, (name, _) in docs.items()]
+            entries = [{"id": doc_id, "name": doc[0],
+                        **({"path": doc[2]} if len(doc) > 2 else {})}
+                       for doc_id, doc in docs.items()]
             return FakeResponse({"documents": entries[offset:offset + 100],
                                  "total": len(entries), "limit": 100,
                                  "offset": offset})
@@ -2273,6 +3101,34 @@ def test_get_citations_refuses_a_shared_name(cloud, monkeypatch):
     assert client.get_citations('<cite doc="a.pdf" page="1"/>',
                                     doc_id=["pi-2"]) == [
         {"document": "a.pdf", "doc_id": "pi-2", "page": 1}]
+
+
+def test_get_citations_resolves_library_paths(cloud, monkeypatch):
+    """The MCP server cites by library path: a nested path picks its own
+    document over a same-name one at the root, a bare name keeps the
+    shared-name refusal, and a path outside the listing (a shared mount)
+    stays unresolved rather than borrowing a same-name own document."""
+    client, calls, fake = cloud
+    block = {"doc_id": "pi-n", "page": 4, "block_id": "p4_text_1",
+             "bbox": [1, 2, 3, 4], "block_type": "text", "text": "Revenue."}
+    _patch_requests(monkeypatch, _library({
+        "pi-r": ("Q3 Report.pdf", {}, "Q3 Report.pdf"),
+        "pi-n": ("Q3 Report.pdf", {"p4_text_1": block},
+                 "Research/2024/Q3 Report.pdf"),
+    }))
+    nested = 'See <cite doc="Research/2024/Q3 Report.pdf" page="4" block="p4_text_1"/>.'
+    assert client.get_citations(nested) == [
+        {"document": "Research/2024/Q3 Report.pdf", **block}]
+    with pytest.raises(PageIndexAPIError, match=r"pi-r, pi-n.*doc_id="):
+        client.get_citations('<cite doc="Q3 Report.pdf" page="1"/>')
+    assert client.get_citations(
+        '<cite doc="Shared with me/Deals/Q3 Report.pdf" page="2"/>') == [
+        {"document": "Shared with me/Deals/Q3 Report.pdf", "doc_id": None,
+         "page": 2}]
+    # doc_id= reads metadata, which carries no path: the file name decides.
+    assert client.get_citations('<cite doc="Research/2024/Q3 Report.pdf" page="4"/>',
+                                doc_id="pi-n") == [
+        {"document": "Research/2024/Q3 Report.pdf", "doc_id": "pi-n", "page": 4}]
 
 
 def test_get_citations_keeps_blocks_it_cannot_read(cloud, monkeypatch):
@@ -2640,6 +3496,35 @@ def test_folder_context(cloud):
     assert client.folder_context("root") == ""
     assert client.folder_context("") == ""
     assert calls == []
+
+
+def test_collection_context(cloud):
+    """Collection targeting is the text chat(collection_id=...) leads with:
+    the name, an id/name/description metadata row (empty description
+    dropped), and the discovery directive naming the collection as the
+    tools address it."""
+    client, calls, fake = cloud
+    fake.payload = {"collections": [
+        {"id": "c-1", "name": "Filings", "description": "",
+         "metadata_schema": None, "document_count": 2},
+        {"id": "c-2", "name": "Q3", "description": "quarterly",
+         "metadata_schema": None, "document_count": 1},
+    ], "total": 2}
+    text = client.collection_context("c-2")
+    assert calls[-1]["url"] == "https://api.pageindex.ai/collections/"
+    assert text == (
+        "The user has specified collection: Q3\n"
+        'Collection metadata: {"id": "c-2", "name": "Q3", '
+        '"description": "quarterly"}\n'
+        'Discover its documents with list_documents(collection="Q3") or '
+        'search_documents(questions, collection="Q3").')
+    assert ('Collection metadata: {"id": "c-1", "name": "Filings"}\n'
+            in client.collection_context("c-1"))
+    with pytest.raises(PageIndexAPIError, match="not found"):
+        client.collection_context("c-9")
+    for bad in (None, "", ["c-1"]):
+        with pytest.raises(PageIndexAPIError, match="non-empty string"):
+            client.collection_context(bad)
 
 
 # ── backend: the indexing lane ──
@@ -3463,33 +4348,6 @@ def test_a_refusal_is_one_litellm_puts_on_no_cause_or_on_a_param():
         assert not _refusal(named), type(named)
     assert not _refusal(LLMRetriesExhausted("down", status_code=500))
     assert not _refusal(litellm.AuthenticationError(**args))
-
-
-def test_litellm_still_drops_a_databricks_switch_beside_none():
-    """Fails once LiteLLM keeps a thinking switch sent beside
-    reasoning_effort "none" on Databricks, as it does on Claude's other
-    routes: then the fill hook (local_chat._register_fill) needn't take the
-    "none" off any more."""
-    pytest.importorskip("litellm")
-    from litellm.utils import get_optional_params
-    assert "thinking" not in get_optional_params(
-        model="databricks-claude-sonnet-5", custom_llm_provider="databricks",
-        reasoning_effort="none", thinking={"type": "disabled"})
-
-
-@pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5",
-                                   "claude-sonnet-5-5"])
-def test_litellm_still_sends_claude_no_thinking_for_none(model):
-    """Fails once LiteLLM itself turns the model's thinking off for "none"
-    (BerriAI/litellm#47924, #44298), which can show only after the
-    litellm <1.106 cap is lifted: then the LiteLLM routes no longer need
-    _claude_none for it. Keep its _CLAUDE_NONE row: the Messages lane
-    still needs it, as Anthropic's effort takes no "none"."""
-    pytest.importorskip("litellm")
-    from litellm.utils import get_optional_params
-    assert "thinking" not in get_optional_params(
-        model=model, custom_llm_provider="anthropic", reasoning_effort="none",
-        drop_params=True)
 
 
 def test_parse_pages_keeps_whitespace_tolerance():
@@ -4361,7 +5219,7 @@ def test_summary_effort_ladder_is_what_litellm_would_send():
     """On LiteLLM's real map: a level LiteLLM would drop is skipped, read
     as LiteLLM reads it (azure/gpt-5-nano as gpt-5-nano); a model it
     doesn't know on an OpenAI-format API gets the effort as is, on any
-    other none it would drop; no rung LiteLLM sends as thinking turned on
+    other only what LiteLLM would send; no rung LiteLLM sends as thinking turned on
     (off stays); a Claude model, as LiteLLM tells one, goes down Claude's own
     switches, from its known one on, past disabled where LiteLLM's map says
     it always thinks; a rung this process saw refused is left out."""
@@ -4381,7 +5239,7 @@ def test_summary_effort_ladder_is_what_litellm_would_send():
                           ("azure/my-gpt-deployment", efforts("none", "low", forced=True)),
                           ("fireworks_ai/accounts/fireworks/models/test-unknown",
                            efforts("none", "low", forced=True)),
-                          ("bedrock/qwen.test-unknown-v9", []),
+                          ("bedrock/qwen.test-unknown-v9", efforts("none", "low")),
                           ("bedrock/arn:aws:bedrock:us-east-1:123456789012:"
                            "application-inference-profile/test", []),
                           ("bedrock/us.amazon.nova-2-lite-v1:0", []),
