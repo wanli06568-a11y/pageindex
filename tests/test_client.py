@@ -19,7 +19,7 @@ import pytest
 import pageindex.flash
 import pageindex.utils
 from pageindex import (PageClassifyClient, PageExtractClient, PageIndexAPIError,
-                       PageIndexClient, PageSearchClient)
+                       PageIndexClient, PageSearchClient, PageSplitClient)
 
 page_index_module = importlib.import_module("pageindex.page_index_classic")
 
@@ -2130,6 +2130,14 @@ def classifying(served, monkeypatch):
     return PageClassifyClient(client=client), calls, answers
 
 
+@pytest.fixture
+def splitting(served, monkeypatch):
+    client, calls, answers = served
+    monkeypatch.setattr("pageindex.page_split.time.sleep", lambda s: None)
+    monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
+    return PageSplitClient(client=client), calls, answers
+
+
 def test_an_upload_to_search_builds_no_index(searching, sample_pdf, monkeypatch):
     client, calls, answers = searching
     monkeypatch.setattr("pageindex.client.time.sleep", lambda s: None)
@@ -2771,7 +2779,7 @@ def test_classify_sends_a_file_with_its_job_and_waits_for_the_result(
         classifying, sample_pdf):
     client, calls, answers = classifying
     done = {"id": "cls_1", "status": "completed", "pages": [
-        {"page": 3, "class": "invoice", "confidence": 0.9}]}
+        {"page": 3, "type": "invoice", "confidence": 0.9}]}
     later = iter([{"id": "cls_1", "status": "running"}, done])
     def to(method, path, kw):
         if path == "/collections/":
@@ -2791,7 +2799,7 @@ def test_classify_sends_a_file_with_its_job_and_waits_for_the_result(
     assert calls[1]["files"]["file"][0] == "sample.pdf"
     sent = calls[1]["data"]
     assert json.loads(sent.pop("configuration")) == {
-        "classes": [{"name": "invoice", "description": "A bill"}, {"name": "receipt"}],
+        "types": [{"name": "invoice", "description": "A bill"}, {"name": "receipt"}],
         "granularity": "page", "target_pages": "3-9"}
     assert sent == {"collection_id": "c-9"}
 
@@ -2815,7 +2823,7 @@ def test_classify_waits_for_a_file_stored_already_and_classifies_its_document(
     assert [(c["method"], c["path"]) for c in calls][-1] == ("POST", "/classify/")
     assert calls[-1]["data"]["doc_id"] == "pi-1"
     assert json.loads(calls[-1]["data"]["configuration"]) == {
-        "classes": [{"name": "invoice"}], "granularity": "document"}
+        "types": [{"name": "invoice"}], "granularity": "document"}
 
 
 def test_classify_raises_when_the_job_fails(classifying):
@@ -2830,13 +2838,13 @@ def test_classify_raises_when_the_job_fails(classifying):
     assert calls[0]["data"]["doc_id"] == "pi-1"
 
 
-def test_classify_takes_one_name_as_one_class(classifying):
+def test_classify_takes_one_name_as_one_type(classifying):
     client, calls, answers = classifying
     answers.to = lambda method, path, kw: (
         202, {"id": "cls_1", "status": "pending", "doc_id": "pi-1"})
 
     client.classify("pi-1", "email", wait=False)
-    assert json.loads(calls[0]["data"]["configuration"])["classes"] == [
+    assert json.loads(calls[0]["data"]["configuration"])["types"] == [
         {"name": "email"}]
 
 
@@ -2845,12 +2853,137 @@ def test_classify_raises_when_pages_could_not_be_read(classifying):
     answers.to = lambda method, path, kw: (
         (202, {"id": "cls_1", "status": "pending", "doc_id": "pi-1"})
         if method == "POST" else
-        {"id": "cls_1", "status": "completed", "class": "invoice",
+        {"id": "cls_1", "status": "completed", "type": "invoice",
          "confidence": 0.95, "failed_pages": [1, 2]})
 
     with pytest.raises(PageIndexAPIError, match="cls_1 has pages it could not "
                        "read: 1, 2. Its result leaves them out"):
         client.classify("pi-1", ["invoice", "receipt"])
+
+
+def test_page_split_client_is_cloud_only(local_client, monkeypatch):
+    with pytest.raises(PageIndexAPIError, match="cloud-only"):
+        PageSplitClient(client=local_client)
+    with pytest.raises(PageIndexAPIError, match="not both"):
+        PageSplitClient("secret", client=PageIndexClient(api_key="secret"))
+    monkeypatch.setenv("PAGEINDEX_API_KEY", "from-env")
+    assert PageSplitClient().documents._api.api_key == "from-env"
+
+
+def test_split_sends_a_file_with_its_job_and_waits_for_the_result(
+        splitting, sample_pdf):
+    client, calls, answers = splitting
+    done = {"id": "spl_1", "status": "completed", "documents": [
+        {"start_page": 1, "end_page": 1, "type": "Schedule K-1",
+         "identifier": "ABC Partners LP"},
+        {"start_page": 2, "end_page": 2, "type": None}]}
+    later = iter([{"id": "spl_1", "status": "running"}, done])
+    def to(method, path, kw):
+        if path == "/collections/":
+            return {"collections": [{"id": "c-9", "name": "Page Split"}], "total": 1}
+        if path == "/split/":
+            return 202, {"id": "spl_1", "status": "pending", "doc_id": "pi-1"}
+        return next(later)
+    answers.to = to
+    k1 = {"name": "Schedule K-1", "identifier_key": "the partner the K-1 is for"}
+
+    job = client.split(sample_pdf, [k1, "Form 1040"], rules="One return a taxpayer.")
+
+    assert job == done
+    assert [(c["method"], c["path"]) for c in calls] == [
+        ("GET", "/collections/"), ("POST", "/split/"),
+        ("GET", "/split/spl_1/"), ("GET", "/split/spl_1/")]
+    assert calls[1]["files"]["file"][0] == "sample.pdf"
+    sent = calls[1]["data"]
+    configuration = json.loads(sent.pop("configuration"))
+    assert configuration == {
+        "types": [k1, {"name": "Form 1040"}], "rules": "One return a taxpayer."}
+    assert sent == {"collection_id": "c-9"}
+
+
+def test_split_waits_for_a_file_stored_already_and_splits_its_document(
+        splitting, sample_pdf):
+    client, calls, answers = splitting
+    states = iter(["processing", "completed"])
+    def to(method, path, kw):
+        if path == "/collections/":
+            return {"collections": [{"id": "c-9", "name": "Page Split"}], "total": 1}
+        if path == "/split/" and "files" in kw:
+            return 409, {"detail": {"message": "not ready", "doc_id": "pi-1"}}
+        if path == "/doc/pi-1/metadata/":
+            return {"id": "pi-1", "status": next(states)}
+        return 202, {"id": "spl_1", "status": "pending", "doc_id": "pi-1"}
+    answers.to = to
+
+    assert client.split(sample_pdf, wait=False) == {
+        "id": "spl_1", "status": "pending", "doc_id": "pi-1"}
+    assert [(c["method"], c["path"]) for c in calls][-1] == ("POST", "/split/")
+    assert calls[-1]["data"]["doc_id"] == "pi-1"
+    assert json.loads(calls[-1]["data"]["configuration"]) == {}
+
+
+def test_split_raises_when_the_job_fails(splitting):
+    client, calls, answers = splitting
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "spl_1", "status": "pending", "doc_id": "pi-1"})
+        if method == "POST" else
+        {"id": "spl_1", "status": "failed", "error_message": "try again"})
+
+    with pytest.raises(PageIndexAPIError, match="spl_1 failed: try again"):
+        client.split("pi-1")
+    assert calls[0]["data"]["doc_id"] == "pi-1"
+
+
+@pytest.mark.parametrize("types, sent", [
+    ("invoice", [{"name": "invoice"}]),
+    ({"invoice": "A bill", "receipt": None},
+     [{"name": "invoice", "description": "A bill"}, {"name": "receipt"}]),
+])
+def test_split_takes_types_by_name(splitting, types, sent):
+    client, calls, answers = splitting
+    answers.to = lambda method, path, kw: (
+        202, {"id": "spl_1", "status": "pending", "doc_id": "pi-1"})
+
+    client.split("pi-1", types, wait=False)
+    assert json.loads(calls[0]["data"]["configuration"]) == {"types": sent}
+
+
+@pytest.mark.parametrize("types", [
+    {"name": "Schedule K-1", "identifier_key": "the partner"},
+    {"name": "Schedule K-1", "identifier": "the partner"},
+    {"Schedule K-1": "A partner's share", "identifier_key": "the partner"},
+    {"name": "A legal-name record"},
+    {"name": "A legal-name record", "invoice": None},
+])
+def test_split_refuses_types_that_read_as_one_type_or_as_names(splitting, types):
+    client, calls, answers = splitting
+
+    with pytest.raises(PageIndexAPIError, match="pass one type in a list"):
+        client.split("pi-1", types, wait=False)
+    assert calls == []
+
+
+def test_split_reads_its_job_again_after_a_failed_read_and_gives_up_on_the_third(
+        splitting, monkeypatch):
+    client, calls, answers = splitting
+    slept = []
+    monkeypatch.setattr("pageindex.page_split.time.sleep", slept.append)
+    done = {"id": "spl_1", "status": "completed", "documents": []}
+    bad = (502, {"detail": "Bad gateway"})
+    reads = iter([bad, bad, done])
+    answers.to = lambda method, path, kw: (
+        (202, {"id": "spl_1", "status": "pending", "doc_id": "pi-1"})
+        if method == "POST" else next(reads))
+
+    assert client.split("pi-1") == done
+    assert slept == [2.0, 3.0, 4.5]
+    reads = iter([bad, bad, bad])
+    with pytest.raises(PageIndexAPIError, match="read split job spl_1") as raised:
+        client.split("pi-1")
+    assert raised.value.status_code == 502
+    reads = iter([(404, {"detail": "No split job spl_1."})])
+    with pytest.raises(PageIndexAPIError, match="read split job spl_1"):
+        client.split("pi-1")
 
 
 def test_page_image_gives_the_picture(served):
