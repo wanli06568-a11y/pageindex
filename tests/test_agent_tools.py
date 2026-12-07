@@ -7,6 +7,7 @@ import re
 import sys
 import time
 import types
+import warnings
 from pathlib import Path
 
 import pytest
@@ -416,8 +417,10 @@ def test_page_content_preserves_blank_pages(client, store_path):
         {"page_index": 2, "markdown": "content"},
     ]
     seed_doc(store_path, "pi-a", "blanks.pdf", pages=pages)
-    payload, is_error = run(client, "get_page_content", doc_name="blanks.pdf",
-                            pages="1-2")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        payload, is_error = run(client, "get_page_content",
+                                doc_name="blanks.pdf", pages="1-2")
     assert not is_error
     assert payload["content"][0] == {"page": 1, "text": ""}
     assert payload["content"][1] == {"page": 2, "text": "content"}
@@ -2491,7 +2494,8 @@ def test_wait_tolerates_transient_network_failures(fake_cloud_client, monkeypatc
         return original(doc_id)
 
     monkeypatch.setattr(cloud._api, "get_document", flaky)
-    assert cloud.submit_document("x.pdf", wait=True) == {"doc_id": "pi-fake"}
+    assert cloud.submit_document("x.pdf", wait=True) == {
+        "doc_id": "pi-fake", "id": "pi-fake", "status": "completed"}
 
 
 def test_failed_document_status_message(client, store_path):
@@ -2531,7 +2535,8 @@ def test_wait_tolerates_transient_poll_failures(fake_cloud_client, monkeypatch):
         return original(doc_id)
 
     monkeypatch.setattr(cloud._api, "get_document", flaky)
-    assert cloud.submit_document("x.pdf", wait=True) == {"doc_id": "pi-fake"}
+    assert cloud.submit_document("x.pdf", wait=True) == {
+        "doc_id": "pi-fake", "id": "pi-fake", "status": "completed"}
 
 
 import pageindex.utils  # noqa: F401 — its import loads .env
@@ -3141,7 +3146,7 @@ def fake_cloud_client(tmp_path, monkeypatch):
 def test_submit_wait_polls_until_completed(fake_cloud_client):
     cloud = fake_cloud_client(["processing", "processing", "completed"])
     result = cloud.submit_document("whatever.pdf", wait=True)
-    assert result == {"doc_id": "pi-fake"}
+    assert result == {"doc_id": "pi-fake", "id": "pi-fake", "status": "completed"}
     assert cloud._api.polls == 3
 
 
