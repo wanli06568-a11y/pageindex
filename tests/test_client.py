@@ -818,7 +818,7 @@ def test_local_paths_and_images(local_client, indexed_doc):
     assert local_client.get_document_path(indexed_doc) == "sample.pdf"
     for call in (lambda: local_client.get_folder_path("f-1"),
                  lambda: local_client.get_folder_id("Research"),
-                 lambda: local_client.get_page_image(indexed_doc, 1),
+                 lambda: local_client.page_image_url(indexed_doc, 1),
                  lambda: local_client.get_document_image(indexed_doc, "img-0.jpeg")):
         with pytest.raises(PageIndexAPIError, match="is cloud-only"):
             call()
@@ -2212,7 +2212,14 @@ def test_build_outline_builds_the_outline_of_a_document_stored_without_one(servi
     assert client.build_outline("pi/1") == read
     assert (calls[0]["method"], calls[0]["path"]) == ("POST", "/doc/pi%2F1/index")
     assert calls[0]["json"] is None
-    assert [c["path"] for c in calls[1:]] == ["/doc/pi%2F1/?type=outline"] * 2
+    assert [c["path"] for c in calls[1:]] == ["/doc/pi%2F1/?type=outline&format=text"] * 2
+    serve(dict(queued), dict(read))
+    client.build_outline("pi/1", format="json")
+    assert calls[1]["path"] == "/doc/pi%2F1/?type=outline"
+    serve()
+    with pytest.raises(PageIndexAPIError, match='format must be "json" or "text"'):
+        client.build_outline("pi/1", format="md")
+    assert calls == []
 
     serve(dict(queued))
     assert client.build_outline("pi/1", wait=False)["index_status"] == "queued"
@@ -2273,11 +2280,11 @@ def test_get_outline_returns_the_headings_under_result(serving):
             "result": {"pages": 2, "outline": [{"title": "Intro", "page": 1}]}}
 
     serve(dict(read))
-    assert client.get_outline("pi/1") == read
+    assert client.get_outline("pi/1", format="json") == read
     assert (calls[0]["method"], calls[0]["path"]) == ("GET", "/doc/pi%2F1/?type=outline")
     text = {**read, "result": {"pages": 2, "outline": "p.1 Intro"}}
     serve(dict(text))
-    assert client.get_outline("pi/1", format="text") == text
+    assert client.get_outline("pi/1") == text
     assert calls[0]["path"] == "/doc/pi%2F1/?type=outline&format=text"
 
     serve({"doc_id": "pi/1", "index_status": "processing", "result": None})
@@ -2335,7 +2342,10 @@ def test_wait_outline_waits_for_an_outline_being_built(serving):
     serve({"index_status": "queued"}, {"index_status": "processing"}, dict(built))
     assert client.wait_outline("pi/1") == built
     assert [(c["method"], c["path"]) for c in calls] == [
-        ("GET", "/doc/pi%2F1/?type=outline")] * 3
+        ("GET", "/doc/pi%2F1/?type=outline&format=text")] * 3
+    serve({"index_status": "queued"}, dict(built))
+    client.wait_outline("pi/1", format="json")
+    assert [c["path"] for c in calls] == ["/doc/pi%2F1/?type=outline"] * 2
 
     serve({"index_status": "skipped"})
     with pytest.raises(PageIndexAPIError, match="has no outline"):
@@ -2521,13 +2531,13 @@ def test_outlines_are_built_in_the_cloud(local_client, sample_pdf):
 
 
 def test_a_local_documents_outline_is_its_trees_headings(local_client, indexed_doc):
-    read = local_client.get_outline(indexed_doc)
+    read = local_client.get_outline(indexed_doc, "json")
 
     assert (read["outline_structure"], read["tier"]) == ("hierarchical", None)
     assert read["result"] == {"pages": 2, "outline": [
         {"title": "Root Section", "level": 1, "page": 1},
         {"title": "Child Section", "level": 2, "page": 2}]}
-    assert local_client.get_outline(indexed_doc, "text")["result"]["outline"] == (
+    assert local_client.get_outline(indexed_doc)["result"]["outline"] == (
         "Root Section p.1\n    Child Section p.2")
     flat = local_client.get_outline(indexed_doc, "text", outline_structure="flat")
     assert flat["outline_structure"] == "flat"
@@ -2555,7 +2565,7 @@ def test_a_hierarchical_outline_serves_as_the_flat_one(serving):
     assert flat["outline_structure"] == "flat"
     assert flat["result"]["outline"] == "p.1 Our Company|Data Center"
     serve(json.loads(json.dumps(read)))
-    assert client.get_outline("pi-1", outline_structure="hierarchical") == read
+    assert client.get_outline("pi-1", "json", outline_structure="hierarchical") == read
     serve({**read, "outline_structure": "flat"})
     with pytest.raises(PageIndexAPIError,
                        match=r'build_outline\(doc_id, "hierarchical"\)'):
@@ -2718,7 +2728,7 @@ def test_a_local_outline_is_lites_made_by_flash(sample_pdf, tmp_path, monkeypatc
     from tests.conftest import build_pdf
     from tests.test_flash_extraction import _layout_pdf
     monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
-    client = PageOutlineClient()
+    client = PageOutlineClient(mode="local")
     memo = tmp_path / "memo.pdf"
     memo.write_bytes(_layout_pdf([("Mission", ["The launch is named Skylark."]),
                                   ("Budget", ["The budget is 420 euros."]),
@@ -2758,10 +2768,22 @@ def test_an_outline_client_works_through_one_client_or_key(monkeypatch):
     assert PageOutlineClient("secret")._api is not None
     assert PageOutlineClient(client=PageIndexClient())._api is None
     monkeypatch.delenv("PAGEINDEX_API_KEY", raising=False)
-    assert PageOutlineClient()._api is None
+    for mode in (None, "cloud"):
+        with pytest.raises(PageIndexAPIError, match='requires a PageIndex API key.*mode="local"'):
+            PageOutlineClient(mode=mode)
+    assert PageOutlineClient(mode="local")._api is None
     monkeypatch.setenv("PAGEINDEX_API_KEY", "secret")
     assert PageOutlineClient()._api is not None
+    assert PageOutlineClient(mode="local")._api is None
     assert PageOutlineClient(client=PageIndexClient())._api is None
+    for given in ({"api_key": "secret", "mode": "local"},
+                  {"client": PageIndexClient(api_key="secret"), "mode": "local"},
+                  {"client": PageIndexClient(), "mode": "cloud"}):
+        with pytest.raises(PageIndexAPIError, match="disagrees"):
+            PageOutlineClient(**given)
+    assert PageOutlineClient(mode=" Local")._api is None
+    with pytest.raises(PageIndexAPIError, match='"mode" must be'):
+        PageOutlineClient(mode="Lokal")
 
 
 def test_a_tuple_of_pages_is_a_range_of_two(served):
@@ -3656,7 +3678,7 @@ def test_cloud_errors_carry_status_code(cloud, monkeypatch, sample_pdf):
             messages=[{"role": "user", "content": "q"}]),
         lambda: client.get_document("pi-1"),
         lambda: client.get_block("pi-1", "p1_text_1"),
-        lambda: client.get_page_image("pi-1", 1),
+        lambda: client.page_image_url("pi-1", 1),
         lambda: client.get_document_image("pi-1", "img-0.jpeg"),
         lambda: client.delete_document("pi-1"),
         lambda: client.list_documents(),
@@ -3986,13 +4008,16 @@ def test_image_url_request_wiring(cloud):
     fake.payload = {"doc_id": "pi/1", "images": [
         {"page": 3, "mime_type": "image/jpeg", "object_key": "k3",
          "url": "https://signed/page-3.jpg", "expires_in": 3600}]}
-    assert client.get_page_image("pi/1", 3) == "https://signed/page-3.jpg"
+    assert client.page_image_url("pi/1", 3) == "https://signed/page-3.jpg"
     assert calls[-1]["url"] == "https://api.pageindex.ai/doc/s3/pi%2F1/images"
     assert calls[-1]["params"] == {"start": 3, "end": 3}
     assert calls[-1]["headers"] == {"api_key": "secret"}
+    with pytest.warns(DeprecationWarning, match=r"now page_image_url\(\)") as record:
+        assert client.get_page_image("pi/1", 3) == "https://signed/page-3.jpg"
+    assert record[0].filename == __file__
     fake.payload["images"][0]["url"] = None
     with pytest.raises(PageIndexAPIError, match="No image URL returned for page 3"):
-        client.get_page_image("pi/1", 3)
+        client.page_image_url("pi/1", 3)
 
     fake.payload = {"doc_id": "pi/1", "img_id": "img-7.jpeg",
                     "url": "https://signed/img-7.jpeg", "expires_in": 3600}
