@@ -5,7 +5,8 @@ import time
 from functools import partial
 from typing import Any, Literal, Optional, Union
 
-from .client import _NO_KEY, PageIndexClient, _declared_mode, _env_key, _known_format, _start_job
+from .client import (_NO_KEY, PageIndexClient, _declared_mode, _env_key, _known_format,
+                     _read_gap, _start_job)
 from .errors import PageIndexAPIError
 
 
@@ -31,20 +32,25 @@ class PageOutlineClient:
             Defaults to the PAGEINDEX_API_KEY environment variable, as Page
             Search's, Page Extract's, Page Classify's and Page Split's
             clients do; with no key there, raises PageIndexAPIError.
+        base_url (str, optional): The PageIndex API's address, for the
+            cloud. Defaults to https://api.pageindex.ai.
         client (PageIndexClient, optional): A ``PageIndexClient`` to work
-            through, in place of ``api_key``: a cloud one for the cloud, a
-            local one (``PageIndexClient()``) for local mode.
+            through, in place of ``api_key`` and ``base_url``: a cloud one
+            for the cloud, a local one (``PageIndexClient()``) for local
+            mode.
         mode (str, optional): "local" makes outlines on this machine and
             reads no key from the environment; "cloud" needs a key. Must
             agree with ``api_key`` and ``client``.
     """
 
     def __init__(self, api_key: Optional[str] = None, *,
+                 base_url: Optional[str] = None,
                  client: Optional[PageIndexClient] = None,
                  mode: Optional[Literal["cloud", "local"]] = None):
         from .cloud_api import CloudAPI
-        if client is not None and api_key is not None:
-            raise PageIndexAPIError("PageOutlineClient takes api_key or client, not both.")
+        if client is not None and (api_key is not None or base_url is not None):
+            raise PageIndexAPIError(
+                "PageOutlineClient takes api_key and base_url, or client, not both.")
         mode = _declared_mode(mode, "PageOutlineClient")
         if client is None and (mode != "local" or api_key is not None):
             key = api_key if api_key is not None else _env_key()
@@ -52,7 +58,11 @@ class PageOutlineClient:
                 raise PageIndexAPIError(
                     _NO_KEY.format("PageOutlineClient") + ' Or pass mode="local" '
                     "to outline with Flash on this machine, free.")
-            client = PageIndexClient(key)
+            client = PageIndexClient(key, base_url=base_url)
+        elif base_url is not None:
+            raise PageIndexAPIError(
+                'base_url is the PageIndex API\'s address, and mode="local" '
+                "makes outlines on this machine. Drop one of them.")
         self._api = (client._api if client is not None
                      and isinstance(client._api, CloudAPI) else None)
         if mode is not None and (mode == "local") != (self._api is None):
@@ -169,13 +179,14 @@ class PageOutlineClient:
               timeout: float) -> dict:
         import requests
         poll_failures = 0
+        started = time.monotonic()
         while job["status"] in ("pending", "running"):
             if time.monotonic() > deadline:
                 raise PageIndexAPIError(
                     f"Outline job {job['id']} is still {job['status']} after "
                     f"{int(timeout)}s. It goes on running in the cloud — read "
                     "it with get_outline(job_id).")
-            time.sleep(2)
+            time.sleep(_read_gap(started))
             try:
                 job = self._cloud("wait_outline").get_outline_job(job["id"], format)
                 poll_failures = 0

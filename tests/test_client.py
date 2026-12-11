@@ -2064,6 +2064,35 @@ def test_cloud_request_wiring(cloud, sample_pdf):
     assert calls[-1]["headers"] == {"api_key": "other"}
 
 
+def test_every_client_sends_its_requests_to_the_base_url_it_is_given(monkeypatch):
+    urls = []
+    _patch_requests(monkeypatch, lambda method, url, kw: urls.append(url)
+                    or FakeResponse({"status": "processing"}))
+    dev = "https://dev.example/"
+    PageIndexClient(api_key="secret", base_url=dev).get_document("pi-1")
+    PageSearchClient("secret", base_url=dev).documents.get_document("pi-1")
+    PageExtractClient("secret", base_url=dev).get_extract("ext_1")
+    PageSplitClient("secret", base_url=dev).get_split("spl_1")
+    PageClassifyClient("secret", base_url=dev).get_classify("cls_1")
+    PageOutlineClient("secret", base_url=dev).get_outline("otl_1", format="json")
+    PageIndexClient(api_key="secret", base_url=dev + "\n").get_document("pi-1")
+    assert len(urls) == 7
+    assert all(url.startswith("https://dev.example/") and "//" not in url[8:]
+               and "\n" not in url for url in urls)
+
+
+def test_base_url_is_refused_where_it_would_reach_no_cloud():
+    cloud = PageIndexClient(api_key="secret")
+    for make in (lambda: PageExtractClient(base_url="https://dev.example", client=cloud),
+                 lambda: PageOutlineClient(base_url="https://dev.example", client=cloud),
+                 lambda: PageOutlineClient(base_url="https://dev.example", mode="local"),
+                 lambda: PageIndexClient(base_url="https://dev.example"),
+                 lambda: PageIndexClient(api_key="secret", base_url=" / "),
+                 lambda: PageExtractClient("secret", base_url=123)):
+        with pytest.raises(PageIndexAPIError, match="base_url"):
+            make()
+
+
 def test_cloud_collection_wiring(cloud, sample_pdf):
     client, calls, fake = cloud
 
@@ -2635,6 +2664,30 @@ def test_outline_sends_the_pdf_and_waits_for_its_job(outlining, sample_pdf):
     assert (calls[0]["method"], calls[0]["path"]) == ("POST", "/outline/")
     assert calls[0]["data"] == {"outline_structure": "hierarchical", "tier": "pro"}
     assert [c["path"] for c in calls[1:]] == ["/outline/otl_1/?format=text"] * 2
+
+
+def test_outline_waits_read_every_half_second_for_five_seconds_then_every_two(
+        serving, monkeypatch):
+    client, calls, serve = serving
+    clock, slept = [0.0], []
+    def sleep(seconds):
+        slept.append(seconds)
+        clock[0] += seconds
+    monkeypatch.setattr("pageindex.client.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("pageindex.client.time.sleep", sleep)
+
+    serve(*({"id": "otl_1", "status": "running"} for _ in range(13)),
+          {"id": "otl_1", "status": "completed"})
+    PageOutlineClient(client=client).wait_outline("otl_1")
+    assert slept == [0.5] * 10 + [2.0] * 3
+
+    del slept[:]
+    serve({"doc_id": "pi-1", "index_status": "queued"},
+          *({"index_status": "processing"} for _ in range(12)),
+          {"doc_id": "pi-1", "index_status": "completed", "outline_structure": "flat",
+           "tier": "standard", "result": {"pages": 2, "outline": []}})
+    client.build_outline("pi-1")
+    assert slept == [0.5] * 10 + [2.0] * 3
 
 
 def test_an_outline_job_that_fails_raises_its_error(outlining, sample_pdf):
